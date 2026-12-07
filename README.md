@@ -23,12 +23,11 @@ One Linear card, one Discord thread, one Rex session.
 - The bot can read channels, send messages, create channels and
   create threads via the REST API. See `discord/CONNECTOR.md`.
 - First thread is live: OTT-406 (AdMob into admin.3mi.ai).
-- Not yet built: the listener. The bot is REST-only today, so it
-  cannot hear new messages in a thread on its own. The plan is a
-  small resident listener on the Mac mini (Gateway WebSocket, in the
-  style of [openab](https://github.com/openabdev/openab)) that
-  forwards thread messages to the right Rex session and posts
-  progress back.
+- The listener runs on the Mac mini (launchd `ai.3mi.muse-relay`):
+  it holds a Gateway WebSocket and writes every human message in
+  3mi-dev and its threads to a queue file. Muse reads the queue over
+  SSH, answers in the thread and dispatches work to Rex over SSH.
+  See `DESIGN.md` and `listener/README.md`.
 
 ## Layout
 
@@ -37,6 +36,8 @@ One Linear card, one Discord thread, one Rex session.
   verified operations.
 - `discord/connector.yaml` — connector descriptor.
 - `discord/bin/discord.py` — one-call REST helper (`get` / `post`).
+- `DESIGN.md` — architecture, the inbox queue format, Muse-side rules.
+- `listener/` — the Gateway listener (standard library only) and its tests.
 
 ## Setup notes
 

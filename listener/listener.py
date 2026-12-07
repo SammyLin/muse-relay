@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""muse-relay listener (MVP): hear Discord threads, answer fast.
+"""muse-relay listener (v1): hear Discord threads, hand them to Muse.
 
 Listens to the Discord Gateway (WebSocket, no polling) for new messages
-in the 3mi-dev channel and its threads, logs them, and posts a short
-acknowledgement back into the same thread.
+in the 3mi-dev channel and its threads and appends each human message as
+one JSON line to the inbox queue file. It does not reply: Muse reads the
+queue over SSH, answers in the thread and dispatches work to Rex. The
+queue format is documented in ../DESIGN.md ("Inbox queue").
 
 Zero third-party dependencies: the WebSocket client is implemented with
 the standard library (socket + ssl + struct + base64). That keeps the
@@ -15,20 +17,22 @@ Config (environment variables):
   DISCORD_GUILD_ID    default 1320784060892708904 (太空MI)
   DISCORD_CHANNEL_ID  default 1579363446653329521 (3mi-dev)
   DISCORD_GATEWAY_URL override for tests, e.g. ws://127.0.0.1:8765
+  DISCORD_OWNER_ID    default 598355002972700738 (Sammy); sets is_sammy
+  LISTENER_INBOX      default ~/.local/share/muse-relay/inbox.jsonl
   LISTENER_LOG        default listener.log
   LISTENER_STATE      default .listener-state.json
-  LISTENER_REPLY      default "收到，我看一下。"
-  LISTENER_DRY_RUN=1  log replies instead of posting (for tests)
+  LISTENER_DRY_RUN=1  log Discord posts instead of sending (for tests)
 
 Run:  DISCORD_BOT_TOKEN=... python3 listener.py
 Stop: Ctrl-C. State (session id, sequence, seen message ids) is saved
 so the next start resumes the Gateway session instead of replaying.
 """
 import base64
+import datetime
 import json
 import logging
 import os
-import random
+import re
 import socket
 import ssl
 import struct
@@ -41,11 +45,18 @@ CHANNEL_ID = os.environ.get("DISCORD_CHANNEL_ID", "1579363446653329521")
 GATEWAY_URL = os.environ.get(
     "DISCORD_GATEWAY_URL", "wss://gateway.discord.gg/?v=10&encoding=json"
 )
+OWNER_ID = os.environ.get("DISCORD_OWNER_ID", "598355002972700738")  # Sammy
+INBOX_PATH = os.path.expanduser(
+    os.environ.get("LISTENER_INBOX", "~/.local/share/muse-relay/inbox.jsonl")
+)
 LOG_PATH = os.environ.get("LISTENER_LOG", "listener.log")
 STATE_PATH = os.environ.get("LISTENER_STATE", ".listener-state.json")
-REPLY_TEXT = os.environ.get("LISTENER_REPLY", "收到，我看一下。")
 DRY_RUN = os.environ.get("LISTENER_DRY_RUN", "") == "1"
 API_BASE = "https://discord.com/api/v10"
+INBOX_VERSION = 1
+CARD_RE = re.compile(r"^\s*([A-Za-z]+-\d+)\b")
+RETRY_SECONDS = 30
+INBOX_DOWN_NOTICE = "（系統）訊息寫不進 Muse 的佇列，Muse 暫時看不到這裡的新訊息，我會一直重試。"
 
 # Gateway intents: GUILDS (1) | GUILD_MESSAGES (1<<9) | MESSAGE_CONTENT (1<<15)
 INTENTS = 1 | (1 << 9) | (1 << 15)
@@ -268,7 +279,7 @@ class Gateway:
 
 # --------------------------------------------------------------------------
 # REST: post one message (urllib; on the Mac mini there is no proxy that
-# breaks the Authorization header)
+# breaks the Authorization header). Used only for the inbox-down notice.
 # --------------------------------------------------------------------------
 
 def post_message(token, channel_id, content):
@@ -299,29 +310,58 @@ def post_message(token, channel_id, content):
         raise
 
 
-def get_thread_parent(token, channel_id):
-    """Return the parent channel id of a thread, or None. Cached by caller."""
+def get_channel(token, channel_id):
+    """Return a channel object (parent_id, name, ...). Cached by caller."""
     import urllib.request
 
     req = urllib.request.Request(f"{API_BASE}/channels/{channel_id}")
     req.add_header("Authorization", f"Bot {token}")
     req.add_header("User-Agent", "DiscordBot (muse-relay, 1.0)")
     with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode()).get("parent_id")
+        return json.loads(resp.read().decode())
+
+
+def parse_card(thread_name):
+    """'OTT-406 AdMob 接入 admin.3mi.ai' -> 'OTT-406'; no card -> None."""
+    m = CARD_RE.match(thread_name or "")
+    return m.group(1).upper() if m else None
+
+
+def append_line(path, record):
+    """Append one JSON line to the inbox in a single write, then fsync."""
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        written = os.write(fd, line)
+        if written != len(line):
+            raise OSError(f"short write to inbox ({written}/{len(line)} bytes)")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 # --------------------------------------------------------------------------
-# Listener: filter events, log, acknowledge
+# Listener: filter events, append human messages to the inbox queue
 # --------------------------------------------------------------------------
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
 
 class Listener:
-    def __init__(self, token, state_path=STATE_PATH):
+    def __init__(self, token, state_path=STATE_PATH, inbox_path=INBOX_PATH):
         self.token = token
         self.state_path = state_path
-        self.thread_parents = {}   # thread id -> parent channel id
-        self.seen = set()          # message ids already answered
+        self.inbox_path = inbox_path
+        self.channels = {}         # channel id -> {"parent_id", "name"}
+        self.seen = set()          # message ids already queued (or pending)
+        self.pending = []          # records that could not be written yet
         self.own_id = None
-        self.replies_sent = []     # (channel_id, message_id) for tests
+        self.gateway = None        # current Gateway, for session/seq in state
+        self.notices_sent = []     # channel ids told "inbox is down" (tests)
+        self._inbox_down = False
+        self._lock = threading.Lock()
         self._load_state()
 
     def _load_state(self):
@@ -329,36 +369,48 @@ class Listener:
             with open(self.state_path, encoding="utf-8") as f:
                 state = json.load(f)
             self.seen = set(state.get("seen", []))
-            log.info("loaded state: %d seen messages", len(self.seen))
+            self.pending = list(state.get("pending", []))
+            log.info("loaded state: %d seen, %d pending", len(self.seen), len(self.pending))
         except (FileNotFoundError, ValueError):
             pass
 
     def save_state(self, gateway=None):
+        gateway = gateway or self.gateway
         state = {
-            "seen": sorted(self.seen)[-500:],
+            "seen": sorted(self.seen, key=lambda s: (len(s), s))[-500:],
+            "pending": self.pending,
             "session_id": gateway.session_id if gateway else None,
             "seq": gateway.seq if gateway else None,
         }
         tmp = self.state_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(state, f)
-        os.replace(tmp, self.state_path)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False)
+            os.replace(tmp, self.state_path)
+        except OSError as e:
+            log.error("cannot save state: %s", e)
+
+    def channel_info(self, channel_id):
+        """{"parent_id", "name"} for a channel, cached; None if unknown."""
+        info = self.channels.get(channel_id)
+        if info is None:
+            try:
+                ch = get_channel(self.token, channel_id)
+            except Exception as e:
+                log.warning("cannot resolve channel %s: %s", channel_id, e)
+                return None
+            info = {"parent_id": ch.get("parent_id"), "name": ch.get("name")}
+            self.channels[channel_id] = info
+        return info
 
     def in_scope(self, channel_id):
         """True when the message is in 3mi-dev or one of its threads."""
         if channel_id == CHANNEL_ID:
             return True
-        parent = self.thread_parents.get(channel_id)
-        if parent is None:
-            try:
-                parent = get_thread_parent(self.token, channel_id)
-            except Exception as e:
-                log.warning("cannot resolve parent of %s: %s", channel_id, e)
-                return False
-            self.thread_parents[channel_id] = parent
-        return parent == CHANNEL_ID
+        info = self.channel_info(channel_id)
+        return bool(info) and info.get("parent_id") == CHANNEL_ID
 
-    def should_reply(self, message):
+    def should_queue(self, message):
         author = message.get("author", {})
         if author.get("bot"):
             return False
@@ -368,32 +420,87 @@ class Listener:
             return False
         return self.in_scope(message.get("channel_id", ""))
 
+    def make_record(self, message):
+        channel_id = message.get("channel_id", "")
+        is_thread = channel_id != CHANNEL_ID
+        info = self.channels.get(channel_id) or {}
+        thread_name = info.get("name") if is_thread else None
+        author = message.get("author", {})
+        ref = message.get("message_reference") or {}
+        return {
+            "v": INBOX_VERSION,
+            "id": message.get("id"),
+            "ts": message.get("timestamp"),
+            "received_at": utc_now(),
+            "guild_id": message.get("guild_id", GUILD_ID),
+            "channel_id": channel_id,
+            "is_thread": is_thread,
+            "thread_name": thread_name,
+            "card": parse_card(thread_name) if is_thread else None,
+            "author_id": author.get("id"),
+            "author_name": author.get("username"),
+            "author_display": author.get("global_name"),
+            "is_sammy": author.get("id") == OWNER_ID,
+            "content": message.get("content") or "",
+            "attachments": [
+                {"url": a.get("url"), "filename": a.get("filename")}
+                for a in message.get("attachments") or []
+            ],
+            "reply_to": ref.get("message_id"),
+        }
+
+    def flush_pending(self):
+        """Write queued-but-unwritten records in order. True if all written."""
+        with self._lock:
+            while self.pending:
+                record = self.pending[0]
+                try:
+                    append_line(self.inbox_path, record)
+                except OSError as e:
+                    if not self._inbox_down:
+                        log.error("inbox write failed (%s): %s; %d pending, retrying every %ss",
+                                  self.inbox_path, e, len(self.pending), RETRY_SECONDS)
+                        self._inbox_down = True
+                        self._notify_down(record["channel_id"])
+                    self.save_state()
+                    return False
+                self.pending.pop(0)
+                log.info("queued msg %s (%s) from %s",
+                         record["id"], record.get("card") or record["channel_id"],
+                         record.get("author_name"))
+            if self._inbox_down:
+                log.info("inbox writable again, backlog flushed")
+                self._inbox_down = False
+            self.save_state()
+            return True
+
+    def _notify_down(self, channel_id):
+        """Tell the thread once per outage that Muse cannot see it."""
+        try:
+            post_message(self.token, channel_id, INBOX_DOWN_NOTICE)
+            self.notices_sent.append(channel_id)
+        except Exception as e:
+            log.error("cannot post inbox-down notice in %s: %s", channel_id, e)
+
     def on_event(self, name, data):
         if name == "READY":
             self.own_id = data["user"]["id"]
             return
-        if name == "THREAD_CREATE":
-            self.thread_parents[data["id"]] = data.get("parent_id")
-            log.info("thread created: %s (%s) under %s",
-                     data.get("name"), data["id"], data.get("parent_id"))
+        if name in ("THREAD_CREATE", "THREAD_UPDATE"):
+            self.channels[data["id"]] = {"parent_id": data.get("parent_id"),
+                                         "name": data.get("name")}
+            if data.get("parent_id") == CHANNEL_ID:
+                log.info("thread %s: %s (%s)", name.split("_")[1].lower(),
+                         data.get("name"), data["id"])
             return
         if name != "MESSAGE_CREATE":
             return
-        author = data.get("author", {})
-        preview = (data.get("content") or "")[:200].replace("\n", " ")
-        log.info("msg %s in %s from %s: %s",
-                 data.get("id"), data.get("channel_id"),
-                 author.get("username"), preview)
-        if not self.should_reply(data):
+        if not self.should_queue(data):
             return
-        self.seen.add(data["id"])
-        self.save_state()
-        try:
-            result = post_message(self.token, data["channel_id"], REPLY_TEXT)
-            self.replies_sent.append((data["channel_id"], result.get("id")))
-            log.info("replied in %s (msg %s)", data["channel_id"], result.get("id"))
-        except Exception as e:
-            log.error("failed to reply in %s: %s", data["channel_id"], e)
+        with self._lock:
+            self.seen.add(data["id"])
+            self.pending.append(self.make_record(data))
+        self.flush_pending()
 
 
 def main():
@@ -405,9 +512,19 @@ def main():
         token = token[4:].strip()
     setup_logging()
     listener = Listener(token)
+    log.info("inbox queue: %s", listener.inbox_path)
+
+    def retry_pending():
+        while True:
+            if listener.pending:
+                listener.flush_pending()
+            time.sleep(RETRY_SECONDS)
+
+    threading.Thread(target=retry_pending, name="inbox-retry", daemon=True).start()
     backoff = 5
     while True:
         gw = Gateway(GATEWAY_URL, token)
+        listener.gateway = gw
         # restore session for resume
         try:
             with open(STATE_PATH, encoding="utf-8") as f:
